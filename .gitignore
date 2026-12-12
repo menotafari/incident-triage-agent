@@ -6,3 +6,5 @@ __pycache__/
 runbooks/
 .env
 .pytest_cache/
+*.sqlite
+checkpoints/
