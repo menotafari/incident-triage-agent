@@ -78,3 +78,15 @@ When the router sends logs, deploys and metrics at the same time, all three bran
 **Deferred execution decides when the next step runs.** Marking `analyze_incident` with `defer=True` makes it wait until every branch has finished. It then runs once, with all the findings in hand. Without it, an analyst could start as soon as the fastest specialist finished, diagnose from part of the evidence, or run more than once.
 
 **Together** they turn three independent investigations into one combined result. In our run, the analyst saw the deploy record (d-1042, pool 50 → 5), the logs (Hikari pool exhausted, timeouts) and the metrics (pool capped at 5, 41 requests waiting). It linked them into a single diagnosis and proposed rolling back d-1042. The reducers kept every finding, and the deferral meant the analyst only started once all of them were in.
+
+## Step 4 · What are we doing in this step? (Resume a crashed specialist)
+
+In this step we make the parallel workflow survive a crash without throwing away finished work. If the metrics specialist fails partway through, the logs and deploys findings that already completed should stay saved, and only metrics should run again.
+
+We make three changes to `app.py`:
+
+1. **Report what was saved when a run fails.** A new `display_failure()` function reads the thread's latest checkpoint with `graph.get_state(config)`. It prints the error, which specialists' findings are already stored, and which node is still waiting to run (`snapshot.next`). Wrapping the stream in `try/except` replaces a raw traceback with that summary.
+2. **Let a failed thread resume without a decision.** `--decision` becomes optional. With a decision, `resume` still answers the approval gate. Without one, it passes `None`, which tells LangGraph to carry on from the checkpoint and retry whatever is pending.
+3. **Prove it.** `TRIAGE_FAIL=metrics` makes the metrics tool raise "Metrics backend timed out", so the run fails with logs and deploys saved and `investigate` waiting to re-run. After `unset TRIAGE_FAIL`, `python3 app.py resume --thread crash-001` starts a fresh process that runs only the metrics specialist, then continues to synthesis and the approval gate.
+
+This works because the graph streams with `durability="sync"` into `SqliteSaver`. Each finished branch's output is written to SQLite as a pending write before the step completes, so when one sibling crashes, the others' work is already on disk. In a real incident, that means an outage in one backend doesn't cost you the model calls, time and money already spent on the other investigations.
