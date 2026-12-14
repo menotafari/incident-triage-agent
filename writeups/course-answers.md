@@ -1,0 +1,80 @@
+# Course write-up answers
+
+Answers to the NextWork ✍️ prompts, written from our own runs (`smoke-001`, the three specialist runs on INC-2041, `parallel-001` crash, `parallel-002`). Source material for `docs/case-study.md`.
+
+## Step 1 · What does the smoke workflow prove about the starter setup?
+
+The smoke run proves my starter setup works end to end before I add any agents. When `app.py start --thread smoke-001` reaches `WORKFLOW PAUSED` with an approval payload, it confirms five things at once:
+- My Google Cloud project, billing and Vertex AI API are working.
+- The pinned packages installed cleanly.
+- The Gemini model call authenticates and returns structured output.
+- The deterministic policy check routes a risky incident to the human approval gate.
+- `interrupt()` pauses the graph while `SqliteSaver` saves the thread's state to `incident_checkpoints.db`.
+
+That last part means a later `resume` in a fresh process can pick the run up where it stopped. So if something breaks later, I know it's in the multi-agent code I write, not the environment underneath it.
+
+## Step 2 · What are we doing in this step? (Build specialist agents)
+
+In this step we turn the single analyst into three specialist investigators: logs, deploys and metrics. Each one is its own LangChain agent, built with `create_agent` on Gemini 3.7 Flash, and each has three things:
+
+- **One tool, one lane.** The logs agent gets `search_logs`, the deploys agent gets `recent_deploys`, and the metrics agent gets `metric_window`. Each can only read its own kind of evidence.
+- **A focused prompt.** Each agent is told what it's investigating and to base every claim on what its tool returns.
+- **A fixed report format.** Every agent returns the same structured finding: `summary`, `evidence`, `suspected_cause` and `severity`. That gives the coordinator three reports it can compare side by side in the next step.
+
+Then we test each specialist on its own against INC-2041, the checkout outage, using `python3 specialists.py <specialist> INC-2041`. All three rated it SEV1 and found the connection-pool problem from different angles:
+- The deploys agent named the cause, d-1042, which changed `maximumPoolSize` from 50 to 5.
+- The logs agent found the pool dropping to 5 connections and the timeouts that followed.
+- The metrics agent found pool usage stuck at a ceiling of 5 while the queue of waiting requests climbed to 41.
+
+We're building and testing the specialists one at a time before wiring them into a graph. That way, if the team gives a wrong answer later, we already know each investigator works alone, and the problem must be in the routing, the parallel run or how the findings get combined.
+
+## Step 2 · What evidence identified d-1042 or the connection-pool change?
+
+**The deploys specialist identified d-1042.** Its `recent_deploys` evidence shows the deploy reached checkout-api at **14:02 UTC** with the change "Tune DB connection pool: maximumPoolSize 50 -> 5." That was ten minutes before the alert reports HTTP 500s starting at 14:12. It was the only agent that could connect the failure to a specific change and the team that owns it (payments).
+
+**The other two specialists confirmed the pool change on their own, without seeing the deploy record:**
+- **Logs:** at 14:02:07, checkout-api's connections to orders-db "dropped 41 -> 5". By 14:11:58 the pool was full (total=5, active=5, idle=0, waiting=9). At 14:12:03, requests were timing out after 3000 ms with 21 waiting, and `POST /checkout` was returning 500s with `SQLTransientConnectionException`.
+- **Metrics:** `db_pool_active` fell from 23 to a flat ceiling of 5 at 14:05, while `db_pool_waiting` went from 0 to 41. The error rate rose from 0.4% to 18.4%, and p95 latency went from 230 ms to over 3,000 ms. orders-db connections fell from 46 to 6, and its CPU *dropped* from 39% to about 11%. That means the database wasn't overloaded: the bottleneck was checkout-api's own connection pool. payments-gateway stayed healthy, which ruled it out.
+
+The change from 50 to 5 in the deploy matches the "41 → 5" in the logs and the flat line at 5 in the metrics. Those three sources, plus the order of events (deploy at 14:02, pool capped by 14:05, errors from 14:12), point to d-1042 as the cause. No single specialist could have proved it alone: metrics and logs could only say "the pool shrank to 5", and only the deploy record explained why.
+
+## Step 2 · How do the three tool boundaries keep each investigator focused?
+
+Each specialist gets exactly one tool, and that tool can only read one kind of data:
+
+- **Logs investigator → `search_logs(service, min_level)`.** It can only read log lines, for one service at a time, filtered by level, and capped at the last 25 lines.
+- **Deploys investigator → `recent_deploys(service)`.** It can only read the deploy history: what changed, when, and which team made the change.
+- **Metrics investigator → `metric_window(service)`.** It can only read time series for one service.
+
+These limits keep each agent focused in three ways.
+
+1. **It can only reason from its own evidence.** The metrics agent saw the pool cap at 5 and the waiting queue climb to 41, but it had no deploy data, so it described the cause as the pool being "constrained or throttled" and didn't guess at a reason. Only the deploys agent could name d-1042, because only its tool could see deploy records. That keeps each finding honest: every claim traces back to data the agent actually pulled.
+2. **The findings stay independent.** None of the agents read the others' data, so when all three arrive at the same pool change from different directions, they genuinely confirm each other. In our run, the deploys said "50 -> 5", the logs said "41 -> 5", and the metrics showed a flat line at 5. That's three separate lines of evidence, not one theory repeated three times.
+3. **The limits are enforced in code, not just in the prompt.** Every tool is read-only and takes one service at a time, so an agent can't wander across every system or change anything. The logs tool returns 25 lines at most, so it can't flood the model's context. In our run, the logs agent made three tool calls, looking at checkout-api and the services it depends on. That still kept it inside its lane.
+
+The narrow tools also make failures easy to contain. If the metrics backend goes down (the `TRIAGE_FAIL=metrics` switch simulates this), only one investigator fails, and the other two still report back.
+
+## Step 3 · What are we doing in this step? (Route alerts in parallel)
+
+In this step we connect the three specialists into a single LangGraph workflow, so one alert triggers a coordinated investigation:
+
+1. **Router (`route_incident`).** An "incident commander" model reads the alert and sets a first severity. It then chooses which specialists to send: all three for SEV1 or SEV2, and only the one or two most relevant for SEV3 or SEV4. The router's choice and its reason go into the audit log.
+2. **Parallel fan-out (`Send`).** `dispatch_specialists` sends one `Send("investigate", …)` per chosen specialist, so logs, deploys and metrics all run at once instead of one after another. Each copy gets the same brief: the alert, plus the services to check (the failing service and the ones it depends on).
+3. **Safe merging with reducers.** Several branches write to the shared state at the same time, so two fields get merge rules. `findings` uses `operator.add`, which adds each specialist's report to the list instead of overwriting it. `severity` uses `highest_severity`, so if any specialist says SEV1, the incident stays SEV1.
+4. **Deferred synthesis (`analyze_incident`, `defer=True`).** The analyst waits until every specialist has finished. It then combines all the findings into one diagnosis: the most likely cause, the evidence behind it, and one reversible fix. From there it goes through the same policy check and approval gate as before.
+
+For INC-2041, all three specialists investigate in parallel. The analyst then joins the deploy record (d-1042, 50 → 5), the logs (connections 41 → 5, timeouts) and the metrics (pool capped at 5, 41 requests waiting) into one diagnosis, likely "roll back d-1042". Because it's SEV1, it pauses for human approval.
+
+Running the specialists in parallel makes the investigation faster. The reducers mean no finding gets lost or overwritten, and deferring the analyst means the diagnosis is never built from only part of the evidence.
+
+## Step 3 · How do reducers and deferred execution support the parallel graph?
+
+When the router sends logs, deploys and metrics at the same time, all three branches finish in the same step and try to write to the shared state together. Reducers and deferred execution make that safe.
+
+**Reducers decide how simultaneous writes combine.** Without one, a field only accepts one value per step. Our first run (`parallel-001`) crashed with `InvalidUpdateError: At key 'findings': Can receive only one value per step`, because three specialists returned findings at once. We added two reducers to `IncidentState`:
+- `findings: Annotated[list[dict], operator.add]` adds each specialist's report to the list instead of overwriting it, so the analyst receives all three.
+- `severity: Annotated[str, highest_severity]` keeps the worst rating any branch reports. In `parallel-002`, the logs specialist said SEV2 while deploys and metrics said SEV1. The reducer kept SEV1, so a milder opinion couldn't lower the incident's severity and get it past the approval gate.
+
+**Deferred execution decides when the next step runs.** Marking `analyze_incident` with `defer=True` makes it wait until every branch has finished. It then runs once, with all the findings in hand. Without it, an analyst could start as soon as the fastest specialist finished, diagnose from part of the evidence, or run more than once.
+
+**Together** they turn three independent investigations into one combined result. In our run, the analyst saw the deploy record (d-1042, pool 50 → 5), the logs (Hikari pool exhausted, timeouts) and the metrics (pool capped at 5, 41 requests waiting). It linked them into a single diagnosis and proposed rolling back d-1042. The reducers kept every finding, and the deferral meant the analyst only started once all of them were in.
