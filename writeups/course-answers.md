@@ -100,3 +100,16 @@ When I ran `python3 app.py resume --thread crash-001` in a brand-new process, `g
 Once metrics finished, the `operator.add` reducer merged its finding with the two saved ones. The deferred `analyze_incident` node then ran once with all three, just as it would have without the crash. It named d-1042 (HikariCP `maximumPoolSize` 50 → 5) and proposed rolling it back, and the SEV1 policy paused the run at the approval gate.
 
 So the checkpoint did two jobs. It kept the work that succeeded, and it recorded exactly which work was still pending. That saved two model-driven investigations, with their time, tokens and cost, and the recovery worked across processes. The same thing would hold if the CLI or the whole machine had died mid-run.
+
+## Step 5 · What are we doing in this step? (Gate fixes by team)
+
+Until now the workflow had one approval gate. Whoever answered `resume --decision approve` approved every fix, even fixes to services they don't own. In this step, the team that owns each service approves its own fix, and only approved fixes reach the runbook.
+
+1. **Service-aware analysis.** `ANALYSIS_SCHEMA` changes from one `proposed_action` to a list of `actions`, each with a `service` and an `action`. The analyst proposes one reversible fix for each implicated service, at most three. For INC-2041 that's the alerting service, checkout-api, plus any dependency the evidence names.
+2. **Ownership lookup in the policy check.** `policy_check()` maps every action to its owning team through `data/services.json` (checkout-api → payments). The same rules as before decide whether it needs approval: SEV1/SEV2, or restricted terms like rollback or delete. Low-risk actions are recorded straight away as `not required`.
+3. **Fan out one approval per team.** `policy_route()` sends one `Send("approval_gate", ActionTask)` per gated action. Each `approval_gate` branch calls its own `interrupt()` that names its team, service and action, so several teams can be waiting at the same time.
+4. **Merge decisions safely.** `approvals` gets an `operator.add` reducer, the same pattern as `findings`, so each team's one-item decision list is added and none overwrites another.
+5. **A deferred publisher.** `publish_runbook` is added with `defer=True`, so it runs once, after every team has decided. It writes `runbooks/<incident>.md` with only the approved or not-required actions. Every decision, including rejections, stays in the audit log. If every action is rejected, nothing is published.
+6. **A team-aware CLI.** `resume` gets `--team`, so `python3 app.py resume --thread <id> --team payments --decision approve` answers only payments' interrupt and leaves the other teams pending. `resume` with no flags still retries a crashed run, as in Step 4.
+
+It's the same design as the specialists, applied to decisions instead of investigations: parallel branches, a reducer to merge them, and a deferred node that waits for all of them. It also matches how incident response works in a real organisation. A fix is approved by the people accountable for that service, and the runbook keeps a full record of who approved or rejected what.
