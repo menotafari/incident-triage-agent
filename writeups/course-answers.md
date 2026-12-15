@@ -90,3 +90,13 @@ We make three changes to `app.py`:
 3. **Prove it.** `TRIAGE_FAIL=metrics` makes the metrics tool raise "Metrics backend timed out", so the run fails with logs and deploys saved and `investigate` waiting to re-run. After `unset TRIAGE_FAIL`, `python3 app.py resume --thread crash-001` starts a fresh process that runs only the metrics specialist, then continues to synthesis and the approval gate.
 
 This works because the graph streams with `durability="sync"` into `SqliteSaver`. Each finished branch's output is written to SQLite as a pending write before the step completes, so when one sibling crashes, the others' work is already on disk. In a real incident, that means an outage in one backend doesn't cost you the model calls, time and money already spent on the other investigations.
+
+## Step 4 · How did the checkpoint prevent repeated specialist work?
+
+The three specialists run in the same LangGraph super-step. When the metrics branch crashed with "Metrics backend timed out", the logs and deploys branches had already finished. Because the graph runs with `durability="sync"` on `SqliteSaver`, LangGraph wrote their finished outputs to `triage_checkpoints.db` as **pending writes** on the `crash-001` thread before the step as a whole failed. The failure summary showed this directly: `Saved findings: logs, deploys` and `Waiting to re-run: investigate`.
+
+When I ran `python3 app.py resume --thread crash-001` in a brand-new process, `graph_input` was `None`. That told LangGraph to load the thread's latest checkpoint and finish the step it was in, not start over. It saw that the logs and deploys tasks already had saved writes, so it reused them and only re-ran the task without a result: the metrics investigation. The terminal printed only `metrics specialist investigating...` and `metrics specialist done: SEV1`. No logs or deploys lines appeared a second time.
+
+Once metrics finished, the `operator.add` reducer merged its finding with the two saved ones. The deferred `analyze_incident` node then ran once with all three, just as it would have without the crash.
+
+So the checkpoint did two jobs. It kept the work that succeeded, and it recorded exactly which work was still pending. That saved two model-driven investigations, with their time, tokens and cost, and the recovery worked across processes. The same thing would hold if the CLI or the whole machine had died mid-run.
