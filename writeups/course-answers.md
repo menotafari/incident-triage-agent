@@ -113,3 +113,20 @@ Until now the workflow had one approval gate. Whoever answered `resume --decisio
 6. **A team-aware CLI.** `resume` gets `--team`, so `python3 app.py resume --thread <id> --team payments --decision approve` answers only payments' interrupt and leaves the other teams pending. `resume` with no flags still retries a crashed run, as in Step 4.
 
 It's the same design as the specialists, applied to decisions instead of investigations: parallel branches, a reducer to merge them, and a deferred node that waits for all of them. It also matches how incident response works in a real organisation. A fix is approved by the people accountable for that service, and the runbook keeps a full record of who approved or rejected what.
+
+## Step 5 · Why does each gated action need its own approval branch?
+
+Because each action belongs to a different team. One shared approval would let the wrong person decide, or make every team wait on the slowest.
+
+In my `inc-001` run, the analyst proposed two gated actions:
+- **payments (checkout-api):** roll back deploy d-1042 to restore HikariCP `maximumPoolSize` to 50.
+- **platform-data (orders-db):** monitor connection count and query latency to confirm stability once the pool is restored.
+
+`policy_route()` sent one `Send("approval_gate", ActionTask)` for each, and the CLI printed `WORKFLOW PAUSED: 2 team approvals pending`. Separate branches matter for four reasons:
+
+1. **The right owner decides.** Each branch calls its own `interrupt()` carrying one team, service and action. Payments approves the rollback of its own service. Platform-data never approves a change to checkout-api, and payments can't sign off on orders-db.
+2. **Teams decide independently.** `resume --team payments --decision approve` answers only payments' interrupt and leaves platform-data pending. Neither team has to be online at the same moment, and one team's answer can't overwrite another's.
+3. **Decisions can differ.** Payments can approve while platform-data rejects. Each branch returns a one-item `approvals` list, and the `operator.add` reducer keeps every decision. The deferred `publish_runbook` then publishes only the approved actions and still records the rejection in the audit log. A single yes/no gate would force all of the plan through or none of it.
+4. **Accountability.** The runbook records which team approved or rejected which action. That's the audit trail a real change-management or incident-review process asks for, and it's least privilege applied to decisions: each approver has authority only over what they own.
+
+It's the same pattern as the specialists in Step 3: `Send` fans the work out, a reducer merges the results, and a deferred node waits until every branch has finished.
