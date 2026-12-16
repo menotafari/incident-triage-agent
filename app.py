@@ -27,15 +27,29 @@ from specialists import (
 DB_PATH = "triage_checkpoints.db"
 SEVERITY_ORDER = ["SEV4", "SEV3", "SEV2", "SEV1"]
 RUNBOOK_DIR = Path("runbooks")
-# Actions that only observe. Anything else changes a system and needs a human.
+# Approval is the default. The only exemption, on a low-severity incident, is a
+# single-clause observation: it starts with a read-only verb, has no change word,
+# and isn't chained to anything else. Anything wordier waits for a human: a wrongly
+# gated step costs one click, a wrongly exempt one publishes with nobody signing.
 READ_ONLY_VERBS = ("monitor", "verify", "check", "confirm", "investigate", "observe", "review", "watch")
-# Words that mean a "monitor ..." step also changes something ("monitor, then scale to zero").
 CHANGE_WORDS = (
     "roll", "revert", "scale", "restore", "set ", "increase", "decrease", "raise",
     "lower", "update", "apply", "deploy", "change", "fail", "pause", "clear",
     "flush", "purge", "kill", "stop", "terminate", "resize", "patch", "migrate",
-    "then",
+    "drain", "remove", "reboot", "reset", "replace", "edit", "enable", "evict",
 )
+CLAUSE_JOINERS = (",", ";", " and ", " then ", " by ", " before ", " after ", " while ", " to ")
+
+
+def is_observation_only(action: str) -> bool:
+    text = f" {action.strip().lower()} "
+    return (
+        text.strip().startswith(READ_ONLY_VERBS)
+        and not any(word in text for word in CHANGE_WORDS)
+        and not any(joiner in text for joiner in CLAUSE_JOINERS)
+    )
+
+
 RESTRICTED_TERMS = (
     "delete",
     "disable",
@@ -236,22 +250,21 @@ def policy_check(state: IncidentState):
     services = load_json("services.json")
     severity_requires_review = state["severity"] in {"SEV1", "SEV2"}
     actions, approvals = [], []
+    dropped = []
     for proposed in state["analysis"]["actions"]:
-        service = services.get(proposed["service"], {"team": "unowned"})
+        if proposed["service"] not in services:
+            # Never route a fix to a team that doesn't exist.
+            dropped.append(proposed["service"])
+            continue
+        service = services[proposed["service"]]
         searchable_text = f"{state['incident']} {proposed['action']}".lower()
         term_requires_review = any(
             term in searchable_text for term in RESTRICTED_TERMS
         )
-        # Allowlist, not blocklist: only actions that just observe skip review.
-        action_text = proposed["action"].strip().lower()
-        changes_something = not action_text.startswith(READ_ONLY_VERBS) or any(
-            word in action_text for word in CHANGE_WORDS
-        )
         requires_approval = (
             severity_requires_review
             or term_requires_review
-            or changes_something
-            or service["team"] == "unowned"
+            or not is_observation_only(proposed["action"])
         )
         action = {
             "incident_id": state["incident_id"],
@@ -259,8 +272,7 @@ def policy_check(state: IncidentState):
             "service": proposed["service"],
             "action": proposed["action"],
             "policy_reason": (
-                "High severity, a change to a system, an unowned service, "
-                "or restricted operational language."
+                "High severity, restricted language, or a step that changes something."
                 if requires_approval
                 else "Read-only step on a low-severity incident."
             ),
@@ -277,7 +289,8 @@ def policy_check(state: IncidentState):
         "approvals": approvals,
         "status": "policy_checked",
         "audit_log": state["audit_log"]
-        + [f"Policy check: {gated} of {len(actions)} actions need team approval."],
+        + [f"Policy check: {gated} of {len(actions)} actions need team approval."]
+        + [f"Dropped an action on unknown service {name}." for name in dropped],
     }
 
 
