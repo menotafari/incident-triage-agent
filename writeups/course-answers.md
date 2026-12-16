@@ -46,6 +46,14 @@ A router reads the alert, sets a first severity and decides which specialists to
 
 For INC-2041, the analyst joins the deploy record, the logs and the metrics into one conclusion, "roll back d-1042", and because it's SEV1 the run pauses for human approval. Running in parallel makes the investigation faster, and waiting for everyone means the diagnosis is never built from half the evidence.
 
+## Step 3 · What caused the findings update to fail?
+
+The findings update failed because three specialists tried to write to the same field at the same time, and LangGraph didn't know how to combine their answers.
+
+In parallel-001, the router sent logs, deploys and metrics out together, so all three finished in the same step and each returned its own findings. At that point, findings was a plain list with no merge rule, and a plain field can only accept one value per step. Rather than quietly keep one report and throw the other two away, LangGraph stopped the run with InvalidUpdateError: At key 'findings': Can receive only one value per step.
+
+The fix was to give findings a reducer: Annotated[list[dict], operator.add]. That tells LangGraph to add each specialist's report to the list instead of overwriting it, so the analyst receives all three. I gave severity a reducer too (highest_severity), so the worst rating from any specialist always wins.
+
 ## Step 3 · How do reducers and deferred execution support the parallel graph?
 
 When three specialists finish at the same moment, they all try to write to the shared state at once. Reducers decide how those writes combine, and deferred execution decides when the next step is allowed to start.
