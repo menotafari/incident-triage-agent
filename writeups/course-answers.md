@@ -133,10 +133,10 @@ It's the same pattern as the specialists in Step 3: `Send` fans the work out, a 
 
 ## Secret Mission · Why can the status page show a live incident without resuming it?
 
-Because reading state and running the graph are two separate operations, and the status page only reads.
+Looking at a saved game isn't the same as playing it.
 
-Every step of a run is saved as a checkpoint in `triage_checkpoints.db`. When the graph pauses at the team approvals, everything it knows is already on disk: the alert, each specialist's findings, the severity, the analysis, which approvals are in and which interrupts are still waiting. The process that ran it has even exited.
+Every step of a run is saved to `triage_checkpoints.db`. When the graph pauses for approvals, everything is already on disk: the alert, the findings, the severity and which teams still need to answer.
 
-The status page calls `graph.get_state(config)` for a thread. That loads the latest checkpoint and returns a snapshot: `.values` (the state), `.next` (the nodes waiting to run) and `.interrupts` (the pending approval questions). It never calls `stream` or `invoke`, and it never sends `Command(resume=...)`, so no node runs, no model is called, and no approval gets answered by accident. Listing the incidents is a plain `SELECT` on the checkpoint table.
+The status page only reads that save with `graph.get_state()`. It never calls `stream`, `invoke` or `Command(resume=...)`, so nothing runs: no model calls, no approvals answered by accident.
 
-Only a resume, with a team's decision, moves a run forward. So the page can refresh every few seconds and show a paused incident as "waiting on payments and platform-data" while the run stays exactly where it is. It's read-only by design: the people watching the incident get visibility without the power to change it, and only the approvers can move it on.
+Only a team's `resume` moves the incident forward. That means anyone can watch it live, and only the approvers can change it.
