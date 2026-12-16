@@ -8,3 +8,4 @@ runbooks/
 .pytest_cache/
 *.sqlite
 checkpoints/
+.langgraph_api/
