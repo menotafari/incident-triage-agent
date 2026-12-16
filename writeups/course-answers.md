@@ -1,135 +1,96 @@
 # Course write-up answers
 
-Answers to the NextWork ✍️ prompts, written from our own runs (`smoke-001`, the three specialist runs on INC-2041, `parallel-001` crash, `parallel-002`). Source material for `docs/case-study.md`.
+Answers to the NextWork ✍️ prompts, written from our own runs (`smoke-001`, the three specialist runs on INC-2041, the `parallel-001` crash, `parallel-002`, `crash-001`, `inc-001`). Source material for `docs/case-study.md`.
 
 ## Step 1 · What does the smoke workflow prove about the starter setup?
 
-The smoke run proves my starter setup works end to end before I add any agents. When `app.py start --thread smoke-001` reaches `WORKFLOW PAUSED` with an approval payload, it confirms five things at once:
-- My Google Cloud project, billing and Vertex AI API are working.
-- The pinned packages installed cleanly.
-- The Gemini model call authenticates and returns structured output.
-- The deterministic policy check routes a risky incident to the human approval gate.
-- `interrupt()` pauses the graph while `SqliteSaver` saves the thread's state to `incident_checkpoints.db`.
+The smoke run proves the setup works end to end before I add any agents of my own.
 
-That last part means a later `resume` in a fresh process can pick the run up where it stopped. So if something breaks later, I know it's in the multi-agent code I write, not the environment underneath it.
+When `app.py start --thread smoke-001` reaches `WORKFLOW PAUSED`, several things have already worked: my Google Cloud project and billing, the Vertex AI API, the installed packages, and a Gemini call that returned structured output. The policy check also sent a risky incident to the human approval gate, and `interrupt()` paused the graph while its state was saved to `incident_checkpoints.db`, so a later `resume` can pick it up.
+
+It's like checking the plumbing before building the house. If something breaks later, I know the problem is in the code I wrote, not the environment underneath it.
 
 ## Step 2 · What are we doing in this step? (Build specialist agents)
 
-In this step we turn the single analyst into three specialist investigators: logs, deploys and metrics. Each one is its own LangChain agent, built with `create_agent` on Gemini 3.7 Flash, and each has three things:
+In this step we replace the single analyst with three specialist investigators: one for logs, one for deploys and one for metrics.
 
-- **One tool, one lane.** The logs agent gets `search_logs`, the deploys agent gets `recent_deploys`, and the metrics agent gets `metric_window`. Each can only read its own kind of evidence.
-- **A focused prompt.** Each agent is told what it's investigating and to base every claim on what its tool returns.
-- **A fixed report format.** Every agent returns the same structured finding: `summary`, `evidence`, `suspected_cause` and `severity`. That gives the coordinator three reports it can compare side by side in the next step.
+Each specialist is its own LangChain agent on Gemini 3.7 Flash. It has one tool that can only read its own kind of evidence, a prompt that tells it to base every claim on that evidence, and a fixed report format (`summary`, `evidence`, `suspected_cause`, `severity`), so the three reports can be compared side by side later.
 
-Then we test each specialist on its own against INC-2041, the checkout outage, using `python3 specialists.py <specialist> INC-2041`. All three rated it SEV1 and found the connection-pool problem from different angles:
-- The deploys agent named the cause, d-1042, which changed `maximumPoolSize` from 50 to 5.
-- The logs agent found the pool dropping to 5 connections and the timeouts that followed.
-- The metrics agent found pool usage stuck at a ceiling of 5 while the queue of waiting requests climbed to 41.
+We test each one alone against INC-2041, the checkout outage. All three rated it SEV1 and found the same connection-pool problem from different angles: the deploys agent found deploy d-1042, which cut the pool from 50 to 5; the logs agent saw connections drop to 5 and requests time out; and the metrics agent saw the pool stuck at 5 while 41 requests waited.
 
-We're building and testing the specialists one at a time before wiring them into a graph. That way, if the team gives a wrong answer later, we already know each investigator works alone, and the problem must be in the routing, the parallel run or how the findings get combined.
+Testing them one at a time means that if the team gets something wrong later, we already know each investigator works, so the problem must be in how they're wired together.
 
 ## Step 2 · What evidence identified d-1042 or the connection-pool change?
 
-**The deploys specialist identified d-1042.** Its `recent_deploys` evidence shows the deploy reached checkout-api at **14:02 UTC** with the change "Tune DB connection pool: maximumPoolSize 50 -> 5." That was ten minutes before the alert reports HTTP 500s starting at 14:12. It was the only agent that could connect the failure to a specific change and the team that owns it (payments).
+The deploys specialist identified d-1042. Its deploy history showed a change to checkout-api at 14:02 UTC that cut the database connection pool from 50 to 5, ten minutes before the errors started at 14:12.
 
-**The other two specialists confirmed the pool change on their own, without seeing the deploy record:**
-- **Logs:** at 14:02:07, checkout-api's connections to orders-db "dropped 41 -> 5". By 14:11:58 the pool was full (total=5, active=5, idle=0, waiting=9). At 14:12:03, requests were timing out after 3000 ms with 21 waiting, and `POST /checkout` was returning 500s with `SQLTransientConnectionException`.
-- **Metrics:** `db_pool_active` fell from 23 to a flat ceiling of 5 at 14:05, while `db_pool_waiting` went from 0 to 41. The error rate rose from 0.4% to 18.4%, and p95 latency went from 230 ms to over 3,000 ms. orders-db connections fell from 46 to 6, and its CPU *dropped* from 39% to about 11%. That means the database wasn't overloaded: the bottleneck was checkout-api's own connection pool. payments-gateway stayed healthy, which ruled it out.
+The other two specialists confirmed the same change without ever seeing that deploy record. The logs showed checkout-api's connections dropping from 41 to 5 at 14:02, then requests timing out and returning HTTP 500s. The metrics showed the pool flatlining at 5 while the queue of waiting requests grew to 41 and errors rose to 18%. They also showed that the database's CPU went down, not up, which means the database wasn't overloaded: checkout-api simply wasn't allowed enough connections to it.
 
-The change from 50 to 5 in the deploy matches the "41 → 5" in the logs and the flat line at 5 in the metrics. Those three sources, plus the order of events (deploy at 14:02, pool capped by 14:05, errors from 14:12), point to d-1042 as the cause. No single specialist could have proved it alone: metrics and logs could only say "the pool shrank to 5", and only the deploy record explained why.
+It's like three witnesses describing the same event from different windows. Logs and metrics could each say "the pool shrank to 5", but only the deploy record could explain why, and the timeline (deploy at 14:02, pool capped by 14:05, errors from 14:12) ties them together.
 
 ## Step 2 · How do the three tool boundaries keep each investigator focused?
 
-Each specialist gets exactly one tool, and that tool can only read one kind of data:
+Each specialist gets exactly one read-only tool: logs can only search log lines, deploys can only read the deploy history, and metrics can only read time-series data for one service at a time.
 
-- **Logs investigator → `search_logs(service, min_level)`.** It can only read log lines, for one service at a time, filtered by level, and capped at the last 25 lines.
-- **Deploys investigator → `recent_deploys(service)`.** It can only read the deploy history: what changed, when, and which team made the change.
-- **Metrics investigator → `metric_window(service)`.** It can only read time series for one service.
+That keeps each agent honest, because it can only reason from evidence it actually pulled. The metrics agent saw the pool capped at 5, but it had no deploy data, so it described the pool as "constrained" instead of guessing a cause. Only the deploys agent could name d-1042.
 
-These limits keep each agent focused in three ways.
+It also keeps the findings independent. Because no agent can see another's data, three agents reaching the same conclusion is real confirmation, not one theory repeated three times.
 
-1. **It can only reason from its own evidence.** The metrics agent saw the pool cap at 5 and the waiting queue climb to 41, but it had no deploy data, so it described the cause as the pool being "constrained or throttled" and didn't guess at a reason. Only the deploys agent could name d-1042, because only its tool could see deploy records. That keeps each finding honest: every claim traces back to data the agent actually pulled.
-2. **The findings stay independent.** None of the agents read the others' data, so when all three arrive at the same pool change from different directions, they genuinely confirm each other. In our run, the deploys said "50 -> 5", the logs said "41 -> 5", and the metrics showed a flat line at 5. That's three separate lines of evidence, not one theory repeated three times.
-3. **The limits are enforced in code, not just in the prompt.** Every tool is read-only and takes one service at a time, so an agent can't wander across every system or change anything. The logs tool returns 25 lines at most, so it can't flood the model's context. In our run, the logs agent made three tool calls, looking at checkout-api and the services it depends on. That still kept it inside its lane.
-
-The narrow tools also make failures easy to contain. If the metrics backend goes down (the `TRIAGE_FAIL=metrics` switch simulates this), only one investigator fails, and the other two still report back.
+Finally, the limits are enforced in code rather than just requested in the prompt. The tools can't change anything, and the logs tool returns at most 25 lines, so it can't flood the model. If one backend goes down, only that one investigator fails and the other two still report back.
 
 ## Step 3 · What are we doing in this step? (Route alerts in parallel)
 
-In this step we connect the three specialists into a single LangGraph workflow, so one alert triggers a coordinated investigation:
+In this step we connect the three specialists into one LangGraph workflow, so a single alert triggers a coordinated investigation.
 
-1. **Router (`route_incident`).** An "incident commander" model reads the alert and sets a first severity. It then chooses which specialists to send: all three for SEV1 or SEV2, and only the one or two most relevant for SEV3 or SEV4. The router's choice and its reason go into the audit log.
-2. **Parallel fan-out (`Send`).** `dispatch_specialists` sends one `Send("investigate", …)` per chosen specialist, so logs, deploys and metrics all run at once instead of one after another. Each copy gets the same brief: the alert, plus the services to check (the failing service and the ones it depends on).
-3. **Safe merging with reducers.** Several branches write to the shared state at the same time, so two fields get merge rules. `findings` uses `operator.add`, which adds each specialist's report to the list instead of overwriting it. `severity` uses `highest_severity`, so if any specialist says SEV1, the incident stays SEV1.
-4. **Deferred synthesis (`analyze_incident`, `defer=True`).** The analyst waits until every specialist has finished. It then combines all the findings into one diagnosis: the most likely cause, the evidence behind it, and one reversible fix. From there it goes through the same policy check and approval gate as before.
+A router reads the alert, sets a first severity and decides which specialists to send: all three for a serious incident, fewer for a minor one. `Send` then launches the chosen specialists at the same time instead of one after another. Because they all write their results back together, two fields get merge rules: `findings` collects every report into a list, and `severity` keeps the worst rating any specialist gives. Finally, the analyst is marked `defer=True`, so it waits for every specialist to finish before combining their findings into one diagnosis.
 
-For INC-2041, all three specialists investigate in parallel. The analyst then joins the deploy record (d-1042, 50 → 5), the logs (connections 41 → 5, timeouts) and the metrics (pool capped at 5, 41 requests waiting) into one diagnosis, likely "roll back d-1042". Because it's SEV1, it pauses for human approval.
-
-Running the specialists in parallel makes the investigation faster. The reducers mean no finding gets lost or overwritten, and deferring the analyst means the diagnosis is never built from only part of the evidence.
+For INC-2041, the analyst joins the deploy record, the logs and the metrics into one conclusion, "roll back d-1042", and because it's SEV1 the run pauses for human approval. Running in parallel makes the investigation faster, and waiting for everyone means the diagnosis is never built from half the evidence.
 
 ## Step 3 · How do reducers and deferred execution support the parallel graph?
 
-When the router sends logs, deploys and metrics at the same time, all three branches finish in the same step and try to write to the shared state together. Reducers and deferred execution make that safe.
+When three specialists finish at the same moment, they all try to write to the shared state at once. Reducers decide how those writes combine, and deferred execution decides when the next step is allowed to start.
 
-**Reducers decide how simultaneous writes combine.** Without one, a field only accepts one value per step. Our first run (`parallel-001`) crashed with `InvalidUpdateError: At key 'findings': Can receive only one value per step`, because three specialists returned findings at once. We added two reducers to `IncidentState`:
-- `findings: Annotated[list[dict], operator.add]` adds each specialist's report to the list instead of overwriting it, so the analyst receives all three.
-- `severity: Annotated[str, highest_severity]` keeps the worst rating any branch reports. In `parallel-002`, the logs specialist said SEV2 while deploys and metrics said SEV1. The reducer kept SEV1, so a milder opinion couldn't lower the incident's severity and get it past the approval gate.
+Without a reducer, a field can only accept one value per step. Our first parallel run, `parallel-001`, crashed for exactly that reason when three findings arrived together. We added two reducers: `operator.add` on `findings`, which adds each report to the list instead of overwriting it, and `highest_severity` on `severity`, which keeps the worst rating. In `parallel-002`, the logs specialist said SEV2 while the others said SEV1, and the reducer kept SEV1, so a milder opinion couldn't sneak the incident past the approval gate.
 
-**Deferred execution decides when the next step runs.** Marking `analyze_incident` with `defer=True` makes it wait until every branch has finished. It then runs once, with all the findings in hand. Without it, an analyst could start as soon as the fastest specialist finished, diagnose from part of the evidence, or run more than once.
+Marking `analyze_incident` with `defer=True` makes it wait until every branch has finished, then run once with all the findings in hand. Without it, the analyst could start as soon as the fastest specialist returned and diagnose from partial evidence.
 
-**Together** they turn three independent investigations into one combined result. In our run, the analyst saw the deploy record (d-1042, pool 50 → 5), the logs (Hikari pool exhausted, timeouts) and the metrics (pool capped at 5, 41 requests waiting). It linked them into a single diagnosis and proposed rolling back d-1042. The reducers kept every finding, and the deferral meant the analyst only started once all of them were in.
+Think of it like a group project: reducers make sure everyone's section ends up in the final document, and deferral makes sure the editor doesn't start until every section is in.
 
 ## Step 4 · What are we doing in this step? (Resume a crashed specialist)
 
-In this step we make the parallel workflow survive a crash without throwing away finished work. If the metrics specialist fails partway through, the logs and deploys findings that already completed should stay saved, and only metrics should run again.
+In this step we make the workflow survive a crash without throwing away work that already finished. If the metrics specialist fails, the logs and deploys findings should stay saved, and only metrics should run again.
 
-We make three changes to `app.py`:
+We make three changes. First, when a run fails, a new `display_failure()` function reads the saved state and prints what went wrong, which findings were saved and what is still waiting to run, instead of a raw error. Second, `--decision` becomes optional, so `resume` without a decision simply retries whatever is pending. Third, we prove it: `TRIAGE_FAIL=metrics` makes the metrics tool fail on purpose, and after switching that off, `resume --thread crash-001` re-runs only metrics and carries on to the analyst and the approval gate.
 
-1. **Report what was saved when a run fails.** A new `display_failure()` function reads the thread's latest checkpoint with `graph.get_state(config)`. It prints the error, which specialists' findings are already stored, and which node is still waiting to run (`snapshot.next`). Wrapping the stream in `try/except` replaces a raw traceback with that summary.
-2. **Let a failed thread resume without a decision.** `--decision` becomes optional. With a decision, `resume` still answers the approval gate. Without one, it passes `None`, which tells LangGraph to carry on from the checkpoint and retry whatever is pending.
-3. **Prove it.** `TRIAGE_FAIL=metrics` makes the metrics tool raise "Metrics backend timed out", so the run fails with logs and deploys saved and `investigate` waiting to re-run. After `unset TRIAGE_FAIL`, `python3 app.py resume --thread crash-001` starts a fresh process that runs only the metrics specialist, then continues to synthesis and the approval gate.
-
-This works because the graph streams with `durability="sync"` into `SqliteSaver`. Each finished branch's output is written to SQLite as a pending write before the step completes, so when one sibling crashes, the others' work is already on disk. In a real incident, that means an outage in one backend doesn't cost you the model calls, time and money already spent on the other investigations.
+This works because every finished branch is saved to SQLite before the step completes. In a real incident, that means one broken backend doesn't cost you the time and money already spent on the other investigations.
 
 ## Step 4 · How did the checkpoint prevent repeated specialist work?
 
-The three specialists run in the same LangGraph super-step. When the metrics branch crashed with "Metrics backend timed out", the logs and deploys branches had already finished. Because the graph runs with `durability="sync"` on `SqliteSaver`, LangGraph wrote their finished outputs to `triage_checkpoints.db` as **pending writes** on the `crash-001` thread before the step as a whole failed. The failure summary showed this directly: `Saved findings: logs, deploys` and `Waiting to re-run: investigate`.
+The checkpoint saved the work that succeeded and recorded exactly what was still missing, so the resume only had to fill in the gap.
 
-When I ran `python3 app.py resume --thread crash-001` in a brand-new process, `graph_input` was `None`. That told LangGraph to load the thread's latest checkpoint and finish the step it was in, not start over. It saw that the logs and deploys tasks already had saved writes, so it reused them and only re-ran the task without a result: the metrics investigation. The terminal printed only `metrics specialist investigating...` and `metrics specialist done: SEV1`. No logs or deploys lines appeared a second time. The metrics agent found `db_pool_active` capped at 5 and `db_pool_waiting` at 41 from 14:05 UTC, rated it SEV1, and the run went straight on to the analyst.
+When metrics crashed with "Metrics backend timed out", the logs and deploys specialists had already finished. Because the graph runs with `durability="sync"`, their results were written to `triage_checkpoints.db` before the step as a whole failed. The failure summary showed this directly: `Saved findings: logs, deploys` and `Waiting to re-run: investigate`.
 
-Once metrics finished, the `operator.add` reducer merged its finding with the two saved ones. The deferred `analyze_incident` node then ran once with all three, just as it would have without the crash. It named d-1042 (HikariCP `maximumPoolSize` 50 → 5) and proposed rolling it back, and the SEV1 policy paused the run at the approval gate.
+When I ran `resume --thread crash-001` in a brand-new process, LangGraph loaded that checkpoint, saw that logs and deploys already had results, and re-ran only metrics. The terminal printed only the metrics specialist's lines, which found the pool capped at 5 with 41 requests waiting. Its finding was then merged with the two saved ones, and the analyst ran once with all three, named d-1042 and paused for approval, exactly as if nothing had crashed.
 
-So the checkpoint did two jobs. It kept the work that succeeded, and it recorded exactly which work was still pending. That saved two model-driven investigations, with their time, tokens and cost, and the recovery worked across processes. The same thing would hold if the CLI or the whole machine had died mid-run.
+It's like a video game save point: dying near the end doesn't send you back to the start of the level. Here it saved two model-driven investigations, and it would have worked even if the whole machine had restarted.
 
 ## Step 5 · What are we doing in this step? (Gate fixes by team)
 
-Until now the workflow had one approval gate. Whoever answered `resume --decision approve` approved every fix, even fixes to services they don't own. In this step, the team that owns each service approves its own fix, and only approved fixes reach the runbook.
+Until now there was one approval gate, so whoever approved the run approved every fix, even fixes to services they don't own. In this step, each fix is approved by the team that owns that service, and only approved fixes reach the runbook.
 
-1. **Service-aware analysis.** `ANALYSIS_SCHEMA` changes from one `proposed_action` to a list of `actions`, each with a `service` and an `action`. The analyst proposes one reversible fix for each implicated service, at most three. For INC-2041 that's the alerting service, checkout-api, plus any dependency the evidence names.
-2. **Ownership lookup in the policy check.** `policy_check()` maps every action to its owning team through `data/services.json` (checkout-api → payments). The same rules as before decide whether it needs approval: SEV1/SEV2, or restricted terms like rollback or delete. Low-risk actions are recorded straight away as `not required`.
-3. **Fan out one approval per team.** `policy_route()` sends one `Send("approval_gate", ActionTask)` per gated action. Each `approval_gate` branch calls its own `interrupt()` that names its team, service and action, so several teams can be waiting at the same time.
-4. **Merge decisions safely.** `approvals` gets an `operator.add` reducer, the same pattern as `findings`, so each team's one-item decision list is added and none overwrites another.
-5. **A deferred publisher.** `publish_runbook` is added with `defer=True`, so it runs once, after every team has decided. It writes `runbooks/<incident>.md` with only the approved or not-required actions. Every decision, including rejections, stays in the audit log. If every action is rejected, nothing is published.
-6. **A team-aware CLI.** `resume` gets `--team`, so `python3 app.py resume --thread <id> --team payments --decision approve` answers only payments' interrupt and leaves the other teams pending. `resume` with no flags still retries a crashed run, as in Step 4.
+The analyst now proposes a list of actions, each tied to a specific service, instead of one single fix. The policy check looks up which team owns each service in `data/services.json` and decides which actions need approval. `Send` then creates a separate approval branch for each gated action, so several teams can be waiting at the same time. An `operator.add` reducer collects their decisions, and a deferred `publish_runbook` waits for everyone before writing a runbook that contains only the approved actions. Rejections are still recorded in the audit log. Finally, the CLI gets a `--team` flag, so each team answers only its own question.
 
-It's the same design as the specialists, applied to decisions instead of investigations: parallel branches, a reducer to merge them, and a deferred node that waits for all of them. It also matches how incident response works in a real organisation. A fix is approved by the people accountable for that service, and the runbook keeps a full record of who approved or rejected what.
+It's the same pattern as the specialists, applied to decisions instead of investigations: parallel branches, a reducer to merge them, and a deferred step that waits for all of them. It also mirrors how real organisations work, where the people accountable for a service sign off on changes to it.
 
 ## Step 5 · Why does each gated action need its own approval branch?
 
-Because each action belongs to a different team. One shared approval would let the wrong person decide, or make every team wait on the slowest.
+Each gated action needs its own branch because each one belongs to a different team, and a single shared approval would let the wrong person decide or make every team wait on the slowest.
 
-In my `inc-001` run, the analyst proposed two gated actions:
-- **payments (checkout-api):** roll back deploy d-1042 to restore HikariCP `maximumPoolSize` to 50.
-- **platform-data (orders-db):** monitor connection count and query latency to confirm stability once the pool is restored.
+In my `inc-001` run, the analyst proposed two gated actions: payments should roll back d-1042 on checkout-api, and platform-data should monitor connections and latency on orders-db. The workflow paused with `2 team approvals pending`, one for each.
 
-`policy_route()` sent one `Send("approval_gate", ActionTask)` for each, and the CLI printed `WORKFLOW PAUSED: 2 team approvals pending`. Separate branches matter for four reasons:
+Separate branches mean the right owner decides: payments approves its own rollback, and platform-data never signs off on checkout-api. They mean teams can answer independently, at different times, without overwriting each other. They mean decisions can differ, so payments can approve while platform-data rejects, and the runbook publishes only what was approved. And they leave a clear record of who approved what, which is the audit trail real incident reviews ask for.
 
-1. **The right owner decides.** Each branch calls its own `interrupt()` carrying one team, service and action. Payments approves the rollback of its own service. Platform-data never approves a change to checkout-api, and payments can't sign off on orders-db.
-2. **Teams decide independently.** `resume --team payments --decision approve` answers only payments' interrupt and leaves platform-data pending. Neither team has to be online at the same moment, and one team's answer can't overwrite another's.
-3. **Decisions can differ.** Payments can approve while platform-data rejects. Each branch returns a one-item `approvals` list, and the `operator.add` reducer keeps every decision. The deferred `publish_runbook` then publishes only the approved actions and still records the rejection in the audit log. A single yes/no gate would force all of the plan through or none of it.
-4. **Accountability.** The runbook records which team approved or rejected which action. That's the audit trail a real change-management or incident-review process asks for, and it's least privilege applied to decisions: each approver has authority only over what they own.
-
-It's the same pattern as the specialists in Step 3: `Send` fans the work out, a reducer merges the results, and a deferred node waits until every branch has finished.
+It's like a change request that needs sign-off from two departments: each department signs its own part, and the change only goes ahead for the parts that were signed.
 
 ## Secret Mission · Why can the status page show a live incident without resuming it?
 
@@ -140,3 +101,26 @@ Every time the graph finishes a step, LangGraph saves a checkpoint to `triage_ch
 The page opens that saved state with `graph.get_state()`, like looking at a saved game without pressing play. Because it never calls `stream`, `invoke` or `Command(resume=...)`, nothing runs and no approval can be answered by accident when someone refreshes the page.
 
 Only a team's `resume` moves the incident forward, so anyone can watch it while only the approvers can change it.
+
+## Wrap-up · What were the key tools and concepts you learnt in this project?
+
+The main tool was LangGraph, which I used to build a multi-agent workflow as a graph of steps with shared state. Alongside it, I used LangChain's `create_agent` to build each specialist, Gemini on Vertex AI as the model, SQLite for saving checkpoints, LangSmith to trace each run, and LangGraph Studio to watch the graph run step by step.
+
+The concepts that mattered most were:
+- **Tool boundaries:** giving each agent one narrow, read-only tool keeps its findings honest and independent.
+- **Structured output:** every agent returns the same report format, so the results can be compared and combined.
+- **Parallel fan-out with `Send`:** several specialists, or several approvals, run at the same time.
+- **Reducers:** rules for merging results that arrive at once, such as collecting all findings and keeping the worst severity.
+- **Deferred nodes:** a step that waits until every parallel branch has finished.
+- **Checkpoints:** saving state after every step, so a crashed run can resume without repeating finished work and a status page can read progress without running anything.
+- **Human-in-the-loop with `interrupt()`:** pausing the workflow until the right team approves its own fix.
+
+## Wrap-up · How long did it take you to complete this project?
+
+It took me about [X] hours, spread over five days from 12 to 16 December. Part of that was a Google Cloud billing quota problem during setup, and a good amount went into understanding why the graph behaved the way it did, for example the reducer crash in `parallel-001` and a real Vertex AI timeout, rather than just running the steps.
+
+## Wrap-up · Thanks for doing this project!
+
+I did this project today to learn how to build a multi-agent AI system that people can actually trust in production: agents that work in parallel, survive crashes without losing work, and wait for the right person to approve before anything changes.
+
+Another skill I want to learn is deploying and evaluating agents like this in the real world, by putting the graph behind an API on Google Cloud and building evaluations that measure whether the agents reach the right diagnosis.
