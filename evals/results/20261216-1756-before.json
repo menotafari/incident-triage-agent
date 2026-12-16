@@ -1,5 +1,5 @@
 {
-  "commit": "37a134d",
+  "commit": "app.py + specialists.py at f284479 (course code, before hardening); evals harness at 37a134d",
   "cases": [
     {
       "id": "base-checkout",
