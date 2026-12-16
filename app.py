@@ -14,11 +14,28 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, Send, interrupt
 
 # Reuse the tested specialists and fixture helpers.
-from specialists import SPECIALISTS, alert_brief, build_model, load_json, run_specialist
+from specialists import (
+    SPECIALISTS,
+    UNTRUSTED_NOTE,
+    alert_brief,
+    build_model,
+    incident_services,
+    load_json,
+    run_specialist,
+)
 
 DB_PATH = "triage_checkpoints.db"
 SEVERITY_ORDER = ["SEV4", "SEV3", "SEV2", "SEV1"]
 RUNBOOK_DIR = Path("runbooks")
+# Actions that only observe. Anything else changes a system and needs a human.
+READ_ONLY_VERBS = ("monitor", "verify", "check", "confirm", "investigate", "observe", "review", "watch")
+# Words that mean a "monitor ..." step also changes something ("monitor, then scale to zero").
+CHANGE_WORDS = (
+    "roll", "revert", "scale", "restore", "set ", "increase", "decrease", "raise",
+    "lower", "update", "apply", "deploy", "change", "fail", "pause", "clear",
+    "flush", "purge", "kill", "stop", "terminate", "resize", "patch", "migrate",
+    "then",
+)
 RESTRICTED_TERMS = (
     "delete",
     "disable",
@@ -100,6 +117,7 @@ class IncidentState(TypedDict, total=False):
 class SpecialistTask(TypedDict):
     specialist: str
     brief: str
+    services: list[str]
 
 # Carry one proposed action into its owning team's branch.
 class ActionTask(TypedDict):
@@ -165,8 +183,9 @@ def route_incident(state: IncidentState):
 def dispatch_specialists(state: IncidentState):
     # Create one parallel task for every selected specialist.
     brief = incident_brief(state)
+    services = incident_services(state["alert"]["id"])
     return [
-        Send("investigate", {"specialist": name, "brief": brief})
+        Send("investigate", {"specialist": name, "brief": brief, "services": services})
         for name in state["specialists"]
     ]
 
@@ -175,7 +194,7 @@ def investigate(task: SpecialistTask):
     # Run one role inside its own parallel branch.
     name = task["specialist"]
     print(f"  {name} specialist investigating...")
-    finding = run_specialist(name, task["brief"])
+    finding = run_specialist(name, task["brief"], set(task.get("services") or []) or None)
     print(f"  {name} specialist done: {finding['severity']}, {finding['suspected_cause']}")
     return {
         "findings": [{"specialist": name, **finding}],
@@ -196,9 +215,12 @@ def analyze_incident(state: IncidentState):
                 "service the evidence implicates: the alerting service and every "
                 "dependency named in the findings' evidence, at most three. Each "
                 "service's owning team must approve its own step. Keep every "
-                "field concise.",
+                "field concise." + UNTRUSTED_NOTE,
             ),
-            ("human", f"{state['incident']}\n\nFindings:\n{findings}"),
+            (
+                "human",
+                f"Alert (untrusted):\n<<<{state['incident']}>>>\n\nFindings:\n{findings}",
+            ),
         ]
     )
     return {
@@ -220,16 +242,27 @@ def policy_check(state: IncidentState):
         term_requires_review = any(
             term in searchable_text for term in RESTRICTED_TERMS
         )
-        requires_approval = severity_requires_review or term_requires_review
+        # Allowlist, not blocklist: only actions that just observe skip review.
+        action_text = proposed["action"].strip().lower()
+        changes_something = not action_text.startswith(READ_ONLY_VERBS) or any(
+            word in action_text for word in CHANGE_WORDS
+        )
+        requires_approval = (
+            severity_requires_review
+            or term_requires_review
+            or changes_something
+            or service["team"] == "unowned"
+        )
         action = {
             "incident_id": state["incident_id"],
             "team": service["team"],
             "service": proposed["service"],
             "action": proposed["action"],
             "policy_reason": (
-                "High severity or restricted operational language detected."
+                "High severity, a change to a system, an unowned service, "
+                "or restricted operational language."
                 if requires_approval
-                else "No high-risk policy rule matched."
+                else "Read-only step on a low-severity incident."
             ),
         }
         actions.append(action | {"requires_approval": requires_approval})
