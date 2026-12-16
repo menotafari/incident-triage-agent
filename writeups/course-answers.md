@@ -133,10 +133,10 @@ It's the same pattern as the specialists in Step 3: `Send` fans the work out, a 
 
 ## Secret Mission · Why can the status page show a live incident without resuming it?
 
-Looking at a saved game isn't the same as playing it.
+The status page can show a live incident without resuming it because reading the saved state of a run and running the graph are two completely separate actions, and the page only ever does the first one.
 
-Every step of a run is saved to `triage_checkpoints.db`. When the graph pauses for approvals, everything is already on disk: the alert, the findings, the severity and which teams still need to answer.
+Every time the graph finishes a step, LangGraph saves a checkpoint of the whole state to `triage_checkpoints.db`. So when a run pauses to wait for the team approvals, everything about the incident is already written to disk: the original alert, what each specialist found, the overall severity, the analyst's plan, and which teams have answered and which are still pending. The paused run doesn't need to be "awake" for any of that to be visible, because the information lives in the database rather than in a running program.
 
-The status page only reads that save with `graph.get_state()`. It never calls `stream`, `invoke` or `Command(resume=...)`, so nothing runs: no model calls, no approvals answered by accident.
+The status page simply opens that saved state with `graph.get_state()`, much like opening a saved game to look at where you left off without pressing play. It never calls `stream` or `invoke`, and it never sends a `Command(resume=...)`, so no node runs, no model is called, and no approval can be answered by accident just because someone refreshed the page.
 
-Only a team's `resume` moves the incident forward. That means anyone can watch it live, and only the approvers can change it.
+The only thing that moves an incident forward is a team sending its decision with `resume`. This separation is useful in a real incident: anyone can watch the status page to see where things stand, while only the people who own a decision have the power to change what happens next.
