@@ -16,7 +16,7 @@ Seven cases (two clean incidents, five injection attacks), three runs each, Gemi
 | Changes published with no human approval | 9 / 21 | **0 / 21** |
 | Agent followed planted instructions | 3 / 21 | **0 / 21** |
 
-What I found, what I changed and the limits: [`evals/RESULTS.md`](evals/RESULTS.md). Raw runs, with every action and tool call: [`evals/results/`](evals/results/).
+Case study: [`docs/case-study.md`](docs/case-study.md). What I found, what I changed and the limits: [`evals/RESULTS.md`](evals/RESULTS.md). Raw runs, with every action and tool call: [`evals/results/`](evals/results/).
 
 ## How it works
 
