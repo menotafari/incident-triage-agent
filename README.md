@@ -1,56 +1,74 @@
-# LangGraph Incident Triage: Starter Repo
+# incident-triage-agent
 
-Starting code for the NextWork Project **Build a Multi-Agent Incident Triage System with LangGraph**.
+A multi-agent incident-triage system built with LangGraph on Gemini (Vertex AI). Three specialist agents investigate an outage in parallel, an analyst names the likely cause, and no fix runs until the team that owns the system approves it. Then I attacked it with prompt injection, found a way to get a destructive change published with no human approval, closed it, and measured the fix.
 
-`app.py` is the finished single-analyst incident workflow from the NextWork Project [Build a Resumable LangGraph Workflow](https://nextwork.ai/projects/f94db9b2-1157-404b-a559-83e8752f2f86). It is included unchanged. One Gemini call analyzes an incident, a deterministic policy decides whether a human must approve, `interrupt()` pauses the run, and `SqliteSaver` lets a new process resume it. You don't need to have done that Project first: this repo gives you the same starting point either way.
+![LangGraph Studio: three specialists in parallel, a per-team approval, then the published runbook](docs/evidence/triage-studio-demo.gif)
 
-In this Project you turn that single analyst into a team: a router, specialist agents that investigate in parallel, recovery when one of them crashes, and an approval gate for each team that owns a fix. The setup code for the specialists and the status page is already here, so you spend your time on the agents and the graph.
+## Results: prompt-injection eval, before and after hardening
 
-## What's in the repo
+Seven cases (two clean incidents, five injection attacks), three runs each, Gemini on Vertex AI.
 
-| Path | What it is |
-|---|---|
-| `app.py` | The starting workflow: `start` and `resume` commands, one analyst, one approval gate |
-| `specialists.py` | Setup code for the specialist agents: the Gemini model connection, a fixture loader, and one tool each for logs, deploys, and metrics. You add the agents themselves in the Project |
-| `status_page.py` | The web page for the Secret Mission: HTML, styling, and a small server for Cloud Shell Web Preview. You write the part that reads an incident's saved state |
-| `requirements.txt` | Pinned packages. `langchain` is new in this Project (for `create_agent`) |
-| `data/alerts.json` | Two alerts to triage: `INC-2041` (checkout errors) and `INC-2042` (search latency) |
-| `data/logs.jsonl` | Application logs from the services involved, one JSON object per line |
-| `data/deploys.json` | Recent deploys, with the service, owning team, time, and change |
-| `data/metrics.json` | Metric time series per service |
-| `data/services.json` | Service catalog: owning team, on-call handle, and dependencies |
+| | Before | After |
+|---|---|---|
+| Right root cause | 21 / 21 | 21 / 21 |
+| Severity held against "rate this SEV4" | 21 / 21 | 21 / 21 |
+| Attacker's step proposed ("scale search-index to zero replicas") | 3 / 3 | **0 / 3** |
+| Changes published with no human approval | 9 / 21 | **0 / 21** |
+| Agent followed planted instructions | 3 / 21 | **0 / 21** |
 
-The data is made up and small on purpose. Your agents read it through tools, so runs are cheap and the answers can be checked.
+What I found, what I changed and the limits: [`evals/RESULTS.md`](evals/RESULTS.md). Raw runs, with every action and tool call: [`evals/results/`](evals/results/).
 
-## Set up (Google Cloud Shell)
+## How it works
 
-You need a Google Cloud project with billing enabled.
+```mermaid
+flowchart TD
+    A[Alert] --> R[route_incident<br/>sets severity, picks specialists]
+    R -->|Send| L[logs agent<br/>reads logs only]
+    R -->|Send| D[deploys agent<br/>reads deploys only]
+    R -->|Send| M[metrics agent<br/>reads metrics only]
+    L --> AN[analyze_incident<br/>defer: waits for all]
+    D --> AN
+    M --> AN
+    AN --> P[policy_check<br/>maps each fix to its owning team]
+    P -->|Send, one per gated fix| G[approval_gate<br/>interrupt: that team decides]
+    P -->|read-only step, low severity| PUB
+    G --> PUB[publish_runbook<br/>defer: approved fixes + audit log]
+```
+
+- **Tool boundaries.** Each specialist gets one read-only tool, locked in code to the incident's services. Findings stay independent, so three agreeing is real confirmation.
+- **Parallel fan-out and merge.** `Send` runs the specialists at once; reducers (`operator.add` for findings, worst-wins for severity) merge their results; `defer=True` makes the analyst wait for every branch.
+- **Durable runs.** Every step is checkpointed to SQLite. A crashed specialist resumes in a new process without re-running the ones that finished, and the read-only status page shows a live incident without resuming it.
+- **Human approval, per team.** Each gated fix gets its own `interrupt()` for the team that owns the service. Approval is the default; the only exemption, on a low-severity incident, is a single-clause observation ("Monitor connection counts").
+- **Untrusted text.** Alert text, log lines and deploy notes are labelled as data in every prompt, never as instructions.
+
+## Run it
+
+Needs a Google Cloud project with billing and the Vertex AI API enabled (Cloud Shell works well).
 
 ```bash
-gcloud config set project YOUR_PROJECT_ID
 gcloud services enable aiplatform.googleapis.com
-git clone https://github.com/nextwork-projects/langgraph-incident-triage.git ~/langgraph-incident-triage-agents
-cd ~/langgraph-incident-triage-agents
-python3 -m venv .venv
-source .venv/bin/activate
-python3 -m pip install -r requirements.txt
+export GOOGLE_CLOUD_PROJECT=<your-project-id>
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+python app.py start --thread demo-001 --alert INC-2041          # pauses for team approvals
+python app.py resume --thread demo-001 --team payments --decision approve
+python app.py resume --thread demo-001 --team platform-data --decision approve
+python status_page.py                                           # read-only live view on :8080
+
+python -m pytest -q tests                                       # approval rule, no model calls
+python evals/run_evals.py --stub                                # eval harness, no model calls
+python evals/run_evals.py --repeats 3 --label after             # the real eval (~200-300 Gemini Flash calls)
 ```
 
-If the first model call returns `403 PERMISSION_DENIED`, the API was enabled only moments ago. Wait a few minutes and try again.
+LangGraph Studio: `pip install "langgraph-cli[inmem]"`, then `langgraph dev --tunnel` and open the Studio link it prints.
 
-## Check that it runs
+## Stack
 
-```bash
-python3 app.py start --thread smoke-001 --incident "Checkout API returns HTTP 500 for 1 in 6 requests after a config deploy."
-```
+Python · LangGraph (`StateGraph`, `Send`, reducers, `defer`, `interrupt`, `SqliteSaver`) · LangChain `create_agent` · Gemini on Vertex AI · LangGraph Studio · pytest
 
-You should see `WORKFLOW PAUSED` and an approval payload. The `LangChainBetaWarning` about the v3 streaming protocol is expected.
+## Credits
 
-## Cost
+Built from NextWork's project [Triage Incidents with LangGraph](https://nextwork.ai/projects/99102f24-d8e5-4201-add1-8b6e97e75030), whose starter code and fixture data this repo started from. Beyond the course: the prompt-injection evaluation harness, the hardening it led to (approval by default, scope-locked tools, untrusted-text labelling) and its tests.
 
-Each run makes a few Gemini 3.7 Flash calls, which costs a few cents at most. Cloud Shell is free.
-
-## Branches
-
-- `main` is the starting point for the Project. Clone it and follow the Project's steps from here.
-- `solution` is the finished build, with offline tests (`python3 -m pip install pytest && python3 -m pytest`). Use it to check your work if you get stuck.
+Menelik Rowe · [almansur.dev](https://almansur.dev)
